@@ -1,0 +1,56 @@
+import importlib
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANIIMO_STL_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "gradio"))
+    import app as module
+    module = importlib.reload(module)
+    from aniimo_stl import gallery
+    from tests.test_core import DATA
+    module._species = gallery.parse_species(DATA)
+    return module
+
+
+def test_species_and_form_updates(app):
+    form, look = app.on_species("inferlupa")
+    assert form["value"] == "base" and look["value"] == "normal"  # one update per output, not a tuple
+    assert [c[1] for c in look["choices"]] == ["normal", "umbral"]
+    assert app.on_form("inferlupa", "prismana-form")["choices"] == [("Common", "normal")]
+
+
+def test_dropped_path(app, tmp_path):
+    shot = tmp_path / "gradio" / "abc" / "back.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(b"png")
+    url = f"http://127.0.0.1:7890/gradio_api/file={shot}#123"
+    assert app.dropped_path(url) == shot.resolve()
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"x")
+    assert app.dropped_path(f"http://127.0.0.1:7890/gradio_api/file={outside}") is None
+    assert app.dropped_path("https://example.com/a.png") is None
+    text = tmp_path / "gradio" / "abc" / "notes.txt"
+    text.write_text("x")
+    assert app.dropped_path(f"http://x/gradio_api/file={text}") is None
+
+
+def test_shot_drop_selects_view(app, tmp_path):
+    shot = tmp_path / "gradio" / "h" / "back.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(b"png")
+    shots = {"back": str(tmp_path / "data" / "shots" / "back.png"), "_order": ["back"], "_name": "x"}
+    view, image = app.on_shot_drop(shots, f"http://x/gradio_api/file={shot}")
+    assert view["value"] == "back" and image == str(shot.resolve())
+
+
+def test_mesh_name(app, tmp_path):
+    shots = {"front": str(tmp_path / "a" / "front.png"), "_name": "inferlupa-base-normal"}
+    assert app.mesh_name(tmp_path / "cache" / "front.png", shots, "front") == "inferlupa-base-normal-front"
+    assert app.mesh_name(tmp_path / "my photo!.jpg", shots, "front") == "my_photo"

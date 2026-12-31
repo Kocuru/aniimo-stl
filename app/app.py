@@ -20,8 +20,36 @@ SHOTS, MESHES, STL = DATA / "shots", DATA / "meshes", DATA / "stl"
 SETTINGS = DATA / "settings.json"
 CACHE = DATA / "cache" / "gallery-data.json"
 LOOK_LABELS = {"normal": "Common", "umbral": "Umbral", **{f"sparkling-{i}": f"Sparkling {i}" for i in range(1, 13)}}
+IMAGE_SUFFIXES = {".png", ".webp", ".jpg", ".jpeg"}
 
 _species: list[gallery.Species] = []
+
+# Dragging a thumbnail from the gallery gives the browser an image URL, not a file, and Gradio's
+# drop zone only takes files (it clears the field). This catches such a drop on the step-2 image and
+# passes the URL to a hidden textbox; the backend maps it back to the local file.
+DROP_JS = """
+<script>
+document.addEventListener("drop", (ev) => {
+  const zone = ev.target.closest && ev.target.closest("#src-img");
+  if (!zone || (ev.dataTransfer.files && ev.dataTransfer.files.length)) return;
+  let url = ev.dataTransfer.getData("text/uri-list") || ev.dataTransfer.getData("text/plain");
+  if (!url) {
+    const m = (ev.dataTransfer.getData("text/html") || "").match(/src="([^"]+)"/);
+    url = m ? m[1].replace(/&amp;/g, "&") : "";
+  }
+  if (!url) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  const box = document.querySelector("#drop-url textarea, #drop-url input");
+  if (!box) return;
+  box.value = url + "#" + Date.now();
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}, true);
+document.addEventListener("dragover", (ev) => {
+  if (ev.target.closest && ev.target.closest("#src-img")) ev.preventDefault();
+}, true);
+</script>
+"""
 
 
 # --- helpers -------------------------------------------------------------------------------------
@@ -75,13 +103,13 @@ def on_species(slug):
     sp = find(slug)
     forms = [(f.name, f.slug) for f in sp.forms] if sp else []
     first = forms[0][1] if forms else None
-    return gr.update(choices=forms, value=first), *on_form(slug, first)
+    return gr.update(choices=forms, value=first), on_form(slug, first)
 
 
 def on_form(slug, form_slug):
     form = find_form(find(slug), form_slug)
     looks = [(LOOK_LABELS.get(l, l), l) for l in form.looks] if form else []
-    return (gr.update(choices=looks, value="normal" if form and "normal" in form.looks else (looks[0][1] if looks else None)),)
+    return gr.update(choices=looks, value="normal" if form and "normal" in form.looks else (looks[0][1] if looks else None))
 
 
 def refresh_species():
@@ -99,8 +127,51 @@ def download(slug, form_slug, look, spin, progress=gr.Progress()):
     msg = f"{sp.name} · {form.name} · {LOOK_LABELS.get(look, look)}: nowych {res['saved']}, było {res['skipped']}"
     if res["missing"]:
         msg += f", brak {res['missing']}"
-    state = {k: str(v) for k, v in res["shots"].items()} | {"_name": safe_name(sp.slug, form.slug, look)}
-    return items, msg, state, gr.update(value="threequarter" if "threequarter" in res["shots"] else None)
+    state = {k: str(v) for k, v in res["shots"].items()} | {"_name": safe_name(sp.slug, form.slug, look),
+                                                           "_order": list(res["shots"])}
+    first = "threequarter" if "threequarter" in res["shots"] else next(iter(res["shots"]), None)
+    return items, msg, state, gr.update(value=first), (state.get(first) if first else None)
+
+
+def on_view(shots, view):
+    """Radio in step 2 -> put that shot into the TRELLIS image."""
+    return shots.get(view) if shots and view in shots else gr.update()
+
+
+def on_shot_click(shots, evt: gr.SelectData):
+    """Click on a thumbnail in step 1 -> that shot goes to step 2."""
+    order = (shots or {}).get("_order") or []
+    view = order[evt.index] if 0 <= evt.index < len(order) else None
+    if view and view in shots:
+        return gr.update(value=view), shots[view]
+    return gr.update(), gr.update()
+
+
+def on_shot_drop(shots, url):
+    """Thumbnail dropped on the step-2 image: map the Gradio file URL back to the local shot."""
+    path = dropped_path(url)
+    if path is None:
+        gr.Warning("Ten obrazek nie pochodzi z kroku 1. Zapisz go na dysku i przeciągnij plik.")
+        return gr.update(), gr.update()
+    view = next((v for v in (shots or {}).get("_order") or [] if Path(shots[v]).name == path.name), None)
+    return (gr.update(value=view) if view else gr.update()), str(path)
+
+
+def dropped_path(url: str) -> Path | None:
+    from tempfile import gettempdir
+    from urllib.parse import unquote
+    raw = unquote((url or "").split("#")[0])
+    if "file=" not in raw:
+        return None
+    path = Path(raw.split("file=", 1)[1].split("?")[0])
+    allowed = [DATA.resolve(), Path(os.environ.get("GRADIO_TEMP_DIR", Path(gettempdir()) / "gradio")).resolve()]
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if resolved.suffix.lower() not in IMAGE_SUFFIXES or not resolved.is_file():
+        return None
+    return resolved if any(a == resolved or a in resolved.parents for a in allowed) else None
 
 
 # --- step 2: TRELLIS -------------------------------------------------------------------------------
@@ -114,16 +185,27 @@ def check_trellis(url):
     return found, f"Połączono z TRELLIS: `{found}`"
 
 
-def generate(shots, view, url, vram, faces, seed, progress=gr.Progress()):
-    if not shots or view not in shots:
-        raise gr.Error("Najpierw pobierz ujęcia w kroku 1 i wybierz jedno z nich.")
+def mesh_name(image: Path, shots: dict, view: str | None) -> str:
+    """Shot from step 1 -> '<aniimo>-<form>-<look>-<view>', any other image -> its file name.
+
+    Gradio copies the image to its cache but keeps the file name, so the name is compared, not the path.
+    """
+    if shots and view in shots and Path(shots[view]).name == image.name:
+        return f"{shots['_name']}-{view}"
+    return safe_name(image.stem)
+
+
+def generate(image, shots, view, url, vram, faces, seed, progress=gr.Progress()):
+    if not image or not Path(image).exists():
+        raise gr.Error("Brak obrazu dla TRELLIS. Pobierz ujęcia w kroku 1 albo przeciągnij obraz do pola w kroku 2.")
     found = trellis.find_url(url or None)
     if not found:
         raise gr.Error("TRELLIS nie odpowiada. Uruchom go w Pinokio i kliknij „Sprawdź połączenie”.")
     progress(0.1, desc="TRELLIS generuje siatkę (pierwszy raz pobiera modele, to potrwa)…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = MESHES / f"{shots['_name']}-{view}-{stamp}.glb"
-    path, status = trellis.generate_mesh(found, Path(shots[view]), out, vram=vram, faces=int(faces), seed=int(seed))
+    src = Path(image)
+    out = MESHES / f"{mesh_name(src, shots, view)}-{stamp}.glb"
+    path, status = trellis.generate_mesh(found, src, out, vram=vram, faces=int(faces), seed=int(seed))
     return str(path), str(path), f"Siatka gotowa: `{path.name}`  \n{status}", str(path)
 
 
@@ -131,6 +213,9 @@ def use_uploaded(file):
     if not file:
         return gr.update(), gr.update(), "", None
     src = Path(file)
+    if src.suffix.lower() in IMAGE_SUFFIXES:
+        raise gr.Error("To jest obraz, a to pole przyjmuje gotową siatkę 3D. Obraz przeciągnij do pola "
+                       "„Obraz dla TRELLIS” obok.")
     if src.suffix.lower() not in mesh.SUFFIXES:
         raise gr.Error("Obsługiwane pliki: GLB, GLTF, OBJ, PLY, STL.")
     dst = MESHES / src.name
@@ -160,11 +245,12 @@ def build() -> gr.Blocks:
         startup = f"{len(choices)} Aniimo w galerii."
     except OSError as e:
         choices, startup = [], f"Nie udało się pobrać listy Aniimo ({e}). Sprawdź internet i kliknij „Odśwież listę”."
-    with gr.Blocks(title="Aniimo STL") as demo:
+    with gr.Blocks(title="Aniimo STL", head=DROP_JS, css=".hidden-drop { display: none !important; }") as demo:
         gr.Markdown("# Aniimo STL\nUjęcia z [galerii aniimotools.dev](https://aniimotools.dev/gallery/) → siatka z TRELLIS → STL do druku. "
                     "Modele należą do twórców gry Aniimo: tylko na własny użytek.")
         shots_state = gr.State({})
         mesh_state = gr.State(None)
+        drop_url = gr.Textbox(elem_id="drop-url", container=False, elem_classes="hidden-drop")
 
         with gr.Accordion("Połączenie z TRELLIS", open=False):
             with gr.Row():
@@ -183,19 +269,23 @@ def build() -> gr.Blocks:
             refresh = gr.Button("Odśwież listę Aniimo", size="sm")
             shots_folder = gr.Button("Otwórz folder ujęć", size="sm")
         dl_msg = gr.Markdown(startup)
-        shots_view = gr.Gallery(label="Ujęcia", columns=5, height=260, object_fit="contain")
+        shots_view = gr.Gallery(label="Ujęcia (kliknij, żeby wysłać do kroku 2, albo przeciągnij)", columns=5,
+                                height=260, object_fit="contain", allow_preview=False)
 
         gr.Markdown("## 2 · Siatka z TRELLIS")
         with gr.Row():
-            view = gr.Radio([(gallery.VIEW_LABELS[v], v) for v in gallery.VIEWS], value="threequarter",
-                            label="Ujęcie wysyłane do TRELLIS (najlepiej trzy czwarte albo przód)")
-        with gr.Row():
-            vram = gr.Radio([("Low VRAM (8–12 GB)", "low"), ("High VRAM (16 GB+)", "high")], value="low", label="Tryb")
-            faces = gr.Slider(50_000, 700_000, value=250_000, step=10_000, label="Liczba ścian")
-            seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
+            with gr.Column(scale=1):
+                src_img = gr.Image(type="filepath", image_mode="RGBA", sources=["upload", "clipboard"], height=300,
+                                   label="Obraz dla TRELLIS: przeciągnij ujęcie albo własny obrazek", elem_id="src-img")
+            with gr.Column(scale=2):
+                view = gr.Radio([(gallery.VIEW_LABELS[v], v) for v in gallery.VIEWS], value="threequarter",
+                                label="Ujęcie z kroku 1 (najlepiej trzy czwarte albo przód)")
+                vram = gr.Radio([("Low VRAM (8–12 GB)", "low"), ("High VRAM (16 GB+)", "high")], value="low", label="Tryb")
+                faces = gr.Slider(50_000, 700_000, value=250_000, step=10_000, label="Liczba ścian")
+                seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
         with gr.Row():
             gen_btn = gr.Button("Generuj siatkę w TRELLIS", variant="primary")
-            upload = gr.File(label="…albo wczytaj własną siatkę (GLB/OBJ/PLY/STL)", file_types=list(mesh.SUFFIXES), height=90)
+            upload = gr.File(label="…albo wczytaj gotową siatkę 3D (GLB/OBJ/PLY/STL)", height=90)
         gen_msg = gr.Markdown()
         with gr.Row():
             mesh_view = gr.Model3D(label="Siatka", height=380)
@@ -219,9 +309,13 @@ def build() -> gr.Blocks:
         sp.change(on_species, sp, [form, look])
         form.change(on_form, [sp, form], [look])
         refresh.click(refresh_species, None, [sp, dl_msg])
-        dl_btn.click(download, [sp, form, look, spin], [shots_view, dl_msg, shots_state, view])
+        dl_btn.click(download, [sp, form, look, spin], [shots_view, dl_msg, shots_state, view, src_img])
+        shots_view.select(on_shot_click, shots_state, [view, src_img])
+        drop_url.input(on_shot_drop, [shots_state, drop_url], [view, src_img])
+        view.input(on_view, [shots_state, view], src_img)
         shots_folder.click(lambda: open_folder(SHOTS), None, dl_msg)
-        gen_btn.click(generate, [shots_state, view, url, vram, faces, seed], [mesh_view, mesh_file, gen_msg, mesh_state])
+        gen_btn.click(generate, [src_img, shots_state, view, url, vram, faces, seed],
+                      [mesh_view, mesh_file, gen_msg, mesh_state])
         upload.upload(use_uploaded, upload, [mesh_view, mesh_file, gen_msg, mesh_state])
         stl_btn.click(make_stl, [mesh_state, height, res, largest, smooth], [stl_view, stl_file, stl_msg])
         stl_folder.click(lambda: open_folder(STL), None, stl_msg)
