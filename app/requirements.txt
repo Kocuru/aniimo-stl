@@ -1,0 +1,7 @@
+gradio==5.49.1
+gradio_client
+pillow
+numpy
+scipy
+scikit-image
+trimesh
