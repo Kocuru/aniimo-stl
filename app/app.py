@@ -3,9 +3,11 @@ turn the mesh into a printable STL. Gradio GUI, runs locally next to the 'Trelli
 """
 from __future__ import annotations
 
+import filecmp
 import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -296,11 +298,29 @@ def use_uploaded(file):
                        "„Obraz dla TRELLIS” obok.")
     if src.suffix.lower() not in mesh.SUFFIXES:
         raise gr.Error("Obsługiwane pliki: GLB, GLTF, OBJ, PLY, STL.")
-    dst = MESHES / src.name
+    try:
+        mesh.check_complete(src)
+    except ValueError as e:
+        raise gr.Error(f"{e} Przy dużych plikach lepiej skopiować go do app/data/meshes i wybrać z listy zapisanych.") from e
+    dst = free_name(MESHES / src.name, src)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if not (dst.exists() and dst.stat().st_size == src.stat().st_size):
-        dst.write_bytes(src.read_bytes())
+    if not dst.exists():
+        shutil.copyfile(src, dst)
     return view_of(dst), str(dst), f"Wczytano własną siatkę: `{dst.name}`", str(dst), gr.update(choices=saved_meshes())
+
+
+def free_name(target: Path, src: Path) -> Path:
+    """``target`` if it is free or already holds the same file, else ``name-2``, ``name-3``…
+
+    Never overwrites: an existing mesh may be the only copy of a long generation."""
+    n = 1
+    candidate = target
+    while candidate.exists():
+        if candidate.stat().st_size == src.stat().st_size and filecmp.cmp(candidate, src, shallow=False):
+            return candidate
+        n += 1
+        candidate = target.with_name(f"{target.stem}-{n}{target.suffix}")
+    return candidate
 
 
 # --- saved meshes and viewer previews ---------------------------------------------------------------
@@ -320,8 +340,15 @@ def view_of(path: Path, z_up: bool = False) -> str:
 def saved_meshes() -> list[tuple[str, str]]:
     files = [p for p in MESHES.glob("*") if p.is_file() and p.suffix.lower() in mesh.SUFFIXES]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return [(f"{p.name}  ({p.stat().st_size / 1e6:.0f} MB, {datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M})", p.name)
-            for p in files]
+
+    def label(p: Path) -> str:
+        try:
+            mesh.check_complete(p)
+            bad = ""
+        except ValueError:
+            bad = " — USZKODZONY, niekompletny"
+        return f"{p.name}  ({p.stat().st_size / 1e6:.0f} MB, {datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M}){bad}"
+    return [(label(p), p.name) for p in files]
 
 
 def use_saved(name, progress=gr.Progress()):
@@ -330,6 +357,10 @@ def use_saved(name, progress=gr.Progress()):
     path = (MESHES / name).resolve()
     if path.parent != MESHES.resolve() or not path.is_file():
         raise gr.Error("Nie ma już tego pliku. Kliknij „Odśwież listę”.")
+    try:
+        mesh.check_complete(path)
+    except ValueError as e:
+        raise gr.Error(str(e)) from e
     progress(0.3, desc="Przygotowuję podgląd…")
     return view_of(path), str(path), f"Wybrano zapisaną siatkę: `{path.name}`", str(path)
 

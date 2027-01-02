@@ -237,9 +237,16 @@ def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolu
                 raise ComfyError("ComfyUI skończył, ale nie zapisał siatki.")
             q = urllib.parse.urlencode({"filename": item["filename"], "subfolder": item.get("subfolder", ""),
                                         "type": item.get("type", "output")})
-            data = httpx.get(f"{base}/view?{q}", timeout=300)
+            data = httpx.get(f"{base}/view?{q}", timeout=600)
             data.raise_for_status()
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(data.content)
+            part = out.with_suffix(out.suffix + ".part")
+            part.write_bytes(data.content)
+            expected = int(data.headers.get("Content-Length") or 0)
+            if expected and part.stat().st_size != expected:
+                part.unlink()
+                raise ComfyError(f"Pobieranie siatki z ComfyUI przerwane ({len(data.content)} z {expected} bajtów). "
+                                 f"Plik jest w ComfyUI: output/{item.get('subfolder', '')}/{item['filename']}")
+            part.replace(out)
             return out
     raise ComfyError("Przekroczony czas oczekiwania na ComfyUI.")

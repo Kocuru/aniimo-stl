@@ -44,7 +44,25 @@ class StlResult:
         return d
 
 
+def check_complete(path: Path) -> None:
+    """Raise ValueError when a GLB is cut off (e.g. an interrupted browser upload).
+
+    A GLB header stores the total file length, so a truncated file is caught before any parsing."""
+    if path.suffix.lower() != ".glb":
+        return
+    with open(path, "rb") as fh:
+        head = fh.read(12)
+    if len(head) < 12 or head[:4] != b"glTF":
+        raise ValueError(f"{path.name} nie jest poprawnym plikiem GLB.")
+    expected = int.from_bytes(head[8:12], "little")
+    actual = path.stat().st_size
+    if actual < expected:
+        raise ValueError(f"{path.name} jest niekompletny ({actual / 1e6:.0f} z {expected / 1e6:.0f} MB). "
+                         "Wczytywanie zostało przerwane albo plik jest uszkodzony.")
+
+
 def load_geometry(path: Path) -> trimesh.Trimesh:
+    check_complete(path)
     loaded = trimesh.load(path, force="scene")
     meshes = [g for g in loaded.dump() if isinstance(g, trimesh.Trimesh) and len(g.faces)]
     if not meshes:

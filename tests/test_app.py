@@ -67,6 +67,35 @@ def test_saved_meshes_and_selection(app, tmp_path):
         app.use_saved("../../secret.glb", progress=lambda *a, **k: None)
 
 
+def test_truncated_glb_is_rejected_and_never_overwrites(app, tmp_path):
+    import trimesh
+    import gradio as gr
+    meshes = tmp_path / "data" / "meshes"
+    meshes.mkdir(parents=True)
+    good = meshes / "model.glb"
+    trimesh.creation.icosphere(subdivisions=4).export(good)
+    original = good.read_bytes()
+    upload_dir = tmp_path / "upload"
+    upload_dir.mkdir()
+    cut = upload_dir / "model.glb"
+    cut.write_bytes(original[: len(original) // 2])
+    with pytest.raises(gr.Error, match="niekompletny"):
+        app.use_uploaded(str(cut))
+    assert good.read_bytes() == original
+    assert "USZKODZONY" not in app.saved_meshes()[0][0]
+    (meshes / "broken.glb").write_bytes(original[:100])
+    assert any("USZKODZONY" in label for label, _ in app.saved_meshes())
+    other = upload_dir / "other" / "model.glb"
+    other.parent.mkdir()
+    trimesh.creation.box().export(other)
+    _, _, msg, state, _ = app.use_uploaded(str(other))
+    assert Path(state).name == "model-2.glb" and good.read_bytes() == original
+    same = upload_dir / "same" / "model.glb"
+    same.parent.mkdir()
+    same.write_bytes(original)
+    assert Path(app.use_uploaded(str(same))[3]).name == "model.glb"
+
+
 def test_mesh_name(app, tmp_path):
     shots = {"front": str(tmp_path / "a" / "front.png"), "_name": "inferlupa-base-normal"}
     assert app.mesh_name(tmp_path / "cache" / "front.png", shots, "front") == "inferlupa-base-normal-front"
