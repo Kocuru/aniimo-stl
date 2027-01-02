@@ -277,6 +277,7 @@ def generate_multi(shots, url, swap, resolution, seed, progress=gr.Progress()):
     progress(0.05, desc="Przygotowuję 4 ujęcia…")
     views = {v: Path(shots[v]) for v in shots.get("_order")}
     prepared = rig_views.prepare(views, DATA / "rig" / shots["_name"], swap_sides=swap)
+    progress(0.08, desc="Wysyłam ujęcia do ComfyUI…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out = MESHES / f"{shots['_name']}-4views-{stamp}.glb"
     s = int(seed) if int(seed) >= 0 else int.from_bytes(os.urandom(3), "big")

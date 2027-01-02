@@ -198,6 +198,15 @@ def _error_text(status: dict) -> str:
     return json.dumps(status)[:300]
 
 
+def _queued(base: str, prompt_id: str) -> bool:
+    """True while the prompt waits in ComfyUI's queue (not running yet)."""
+    try:
+        q = httpx.get(f"{base}/queue", timeout=10).json()
+    except (httpx.HTTPError, ValueError):
+        return False
+    return any(len(item) > 1 and item[1] == prompt_id for item in q.get("queue_pending") or [])
+
+
 def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolution: int = 1024,
              fov: float = 20.0, progress=None, timeout: float = 3600) -> Path:
     """Upload the prepared views, run the workflow, copy the GLB to ``out``."""
@@ -213,7 +222,10 @@ def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolu
         time.sleep(2)
         hist = httpx.get(f"{base}/history/{prompt_id}", timeout=30).json().get(prompt_id)
         if progress:
-            progress(None, desc=f"Pixal3D pracuje… {int(time.time() - started)} s")
+            elapsed = int(time.time() - started)
+            where = "czeka w kolejce ComfyUI" if _queued(base, prompt_id) else "Pixal3D liczy siatkę na karcie"
+            # no real progress from the history API: a slow, capped estimate so the bar moves
+            progress(min(0.95, 0.1 + elapsed / 600), desc=f"{where}… {elapsed // 60} min {elapsed % 60:02d} s")
         if not hist:
             continue
         status = hist.get("status") or {}
