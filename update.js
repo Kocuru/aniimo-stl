@@ -2,7 +2,7 @@ module.exports = {
   run: [
     {
       method: "shell.run",
-      params: { message: ["git pull"] },
+      params: { message: ["git log -1 --format=\"Before: %h %s\"", "git pull", "git log -1 --format=\"Now: %h %s\""] },
     },
     {
       method: "shell.run",

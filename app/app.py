@@ -382,6 +382,25 @@ def make_stl(mesh_path, height, resolution_label, largest_only, smooth, detail_m
     return view_of(res.path, z_up=True), str(res.path), res.summary()
 
 
+def app_version() -> str:
+    """Short commit of this checkout (read from .git, no git needed), shown in the header."""
+    git = ROOT.parent / ".git"
+    try:
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref = head[5:]
+            loose = git / ref
+            if loose.exists():
+                return loose.read_text(encoding="utf-8").strip()[:7]
+            for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines():
+                if line.endswith(" " + ref):
+                    return line[:7]
+            return "?"
+        return head[:7]
+    except OSError:
+        return "?"
+
+
 # --- UI --------------------------------------------------------------------------------------------
 
 def build() -> gr.Blocks:
@@ -392,7 +411,7 @@ def build() -> gr.Blocks:
         choices, startup = [], f"Nie udało się pobrać listy Aniimo ({e}). Sprawdź internet i kliknij „Odśwież listę”."
     with gr.Blocks(title="Aniimo STL", head=DROP_JS, css=".hidden-drop { display: none !important; }") as demo:
         gr.Markdown("# Aniimo STL\nUjęcia z [galerii aniimotools.dev](https://aniimotools.dev/gallery/) → siatka z TRELLIS → STL do druku. "
-                    "Modele należą do twórców gry Aniimo: tylko na własny użytek.")
+                    f"Modele należą do twórców gry Aniimo: tylko na własny użytek. · wersja `{app_version()}`")
         shots_state = gr.State({})
         mesh_state = gr.State(None)
         drop_url = gr.Textbox(elem_id="drop-url", container=False, elem_classes="hidden-drop")
