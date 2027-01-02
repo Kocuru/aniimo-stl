@@ -62,3 +62,12 @@ def test_workflow_graph():
         for value in node["inputs"].values():
             if isinstance(value, list):
                 assert value[0] in wf
+
+
+def test_workflow_fine_quality_doubles_steps():
+    names = {"front": "f.png", "left": "l.png", "back": "b.png", "right": "r.png"}
+    std = comfy.workflow(names, seed=7)
+    fine = comfy.workflow(names, seed=7, quality="fine")
+    for node in ("ss_sample", "sh_sample", "hr_sample"):
+        assert fine[node]["inputs"]["steps"] == 2 * std[node]["inputs"]["steps"]
+    assert (std["ss_sample"]["inputs"]["steps"], std["sh_sample"]["inputs"]["steps"]) == (12, 20)  # the template

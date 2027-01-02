@@ -136,8 +136,16 @@ def download_models(url: str, folders, progress=None) -> list[Path]:
 
 # --- workflow ---------------------------------------------------------------------------------------------
 
-def workflow(images: dict[str, str], seed: int = 42, resolution: int = 1024, fov: float = 20.0) -> dict:
-    """API-format workflow: uploaded view images (rig name -> ComfyUI input file name) -> GLB."""
+QUALITY_STEPS = {"standard": (12, 20, 12), "fine": (24, 40, 24)}  # structure, shape, upsampled shape
+
+
+def workflow(images: dict[str, str], seed: int = 42, resolution: int = 1024, fov: float = 20.0,
+             quality: str = "standard") -> dict:
+    """API-format workflow: uploaded view images (rig name -> ComfyUI input file name) -> GLB.
+
+    ``quality``: "standard" uses the sampling steps of the official template, "fine" twice as many
+    (cleaner surfaces, about twice the time, same VRAM)."""
+    ss_steps, sh_steps, hr_steps = QUALITY_STEPS[quality]
     unet, clip, vae = (MODELS[f][0] for f in ("diffusion_models", "clip_vision", "vae"))
     wf = {
         "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
@@ -154,18 +162,18 @@ def workflow(images: dict[str, str], seed: int = 42, resolution: int = 1024, fov
         "empty": {"class_type": "EmptyTrellis2LatentStructure", "inputs": {"batch_size": 1}},
         "ss_sample": {"class_type": "KSampler", "inputs": {
             "model": ["ss_model", 0], "positive": ["cond", 0], "negative": ["cond", 1], "latent_image": ["empty", 0],
-            "seed": int(seed) + 14, "steps": 12, "cfg": 7.5, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
+            "seed": int(seed) + 14, "steps": ss_steps, "cfg": 7.5, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
         "structure": {"class_type": "VaeDecodeStructureTrellis2", "inputs": {"samples": ["ss_sample", 0], "vae": ["vae", 0], "resolution": "32"}},
         "shape_stage": {"class_type": "Trellis2ShapeStage", "inputs": {"positive": ["cond", 0], "negative": ["cond", 1], "voxel": ["structure", 0]}},
         "sh_sample": {"class_type": "KSampler", "inputs": {
             "model": ["sh_model", 0], "positive": ["shape_stage", 0], "negative": ["shape_stage", 1], "latent_image": ["shape_stage", 2],
-            "seed": int(seed), "steps": 20, "cfg": 7.5, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
+            "seed": int(seed), "steps": sh_steps, "cfg": 7.5, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
         "upsample": {"class_type": "Trellis2UpsampleStage", "inputs": {
             "positive": ["shape_stage", 0], "negative": ["shape_stage", 1], "shape_latent": ["sh_sample", 0],
             "vae": ["vae", 0], "target_resolution": int(resolution)}},
         "hr_sample": {"class_type": "KSampler", "inputs": {
             "model": ["sh_model", 0], "positive": ["upsample", 0], "negative": ["upsample", 1], "latent_image": ["upsample", 2],
-            "seed": int(seed), "steps": 12, "cfg": 7.5, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}},
+            "seed": int(seed), "steps": hr_steps, "cfg": 7.5, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}},
         "decode": {"class_type": "VaeDecodeShapeTrellis", "inputs": {"samples": ["hr_sample", 0], "vae": ["vae", 0]}},
         "save": {"class_type": "SaveGLB", "inputs": {"mesh": ["decode", 0], "filename_prefix": f"{SUBFOLDER}/pixal3d"}},
     }
@@ -271,7 +279,8 @@ def _take_result(base: str, item: dict, out: Path, output_dir: Path | None) -> P
 
 
 def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolution: int = 1024,
-             fov: float = 20.0, progress=None, timeout: float = 3600, expected_s: float = 180) -> Path:
+             fov: float = 20.0, progress=None, timeout: float = 3600, expected_s: float = 180,
+             quality: str = "standard") -> Path:
     """Upload the prepared views, run the workflow, move (or download) the GLB to ``out``.
 
     ComfyUI's own copy of the result and the uploaded views are removed afterwards, so nothing is
@@ -279,13 +288,13 @@ def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolu
     base = url.rstrip("/")
     names = {rig: upload(base, p) for rig, p in views.items()}
     try:
-        return _run(base, names, out, seed, resolution, fov, progress, timeout, expected_s)
+        return _run(base, names, out, seed, resolution, fov, progress, timeout, expected_s, quality)
     finally:
         _cleanup_inputs(comfy_dirs(base)[1], names.values())
 
 
-def _run(base, names, out, seed, resolution, fov, progress, timeout, expected_s) -> Path:
-    wf = workflow(names, seed=seed, resolution=resolution, fov=fov)
+def _run(base, names, out, seed, resolution, fov, progress, timeout, expected_s, quality="standard") -> Path:
+    wf = workflow(names, seed=seed, resolution=resolution, fov=fov, quality=quality)
     r = httpx.post(f"{base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex}, timeout=60)
     if r.status_code != 200:
         raise ComfyError(f"ComfyUI odrzucił workflow: {r.text[:800]}")

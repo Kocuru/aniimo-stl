@@ -100,3 +100,29 @@ def test_mesh_name(app, tmp_path):
     shots = {"front": str(tmp_path / "a" / "front.png"), "_name": "inferlupa-base-normal"}
     assert app.mesh_name(tmp_path / "cache" / "front.png", shots, "front") == "inferlupa-base-normal-front"
     assert app.mesh_name(tmp_path / "my photo!.jpg", shots, "front") == "my_photo"
+
+
+def test_generate_multi_makes_variants_with_consecutive_seeds(app, tmp_path, monkeypatch):
+    shots = {"_name": "x-base-normal", "_order": ["front", "left", "back", "right"]}
+    for v in shots["_order"]:
+        shots[v] = str(tmp_path / f"{v}.png")
+    calls = []
+
+    def fake_generate(url, views, out, seed, resolution, progress, quality, expected_s):
+        calls.append((seed, quality))
+        progress(0.5, desc="liczy")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"glb")
+        return out
+
+    monkeypatch.setattr(app.comfy, "find_url", lambda *a, **k: "http://comfy")
+    monkeypatch.setattr(app.comfy, "check", lambda url: {"node": True, "missing": []})
+    monkeypatch.setattr(app.comfy, "generate", fake_generate)
+    monkeypatch.setattr(app.rig_views, "prepare", lambda views, folder, swap_sides: views)
+    monkeypatch.setattr(app, "view_of", lambda path, z_up=False: str(path))
+    seen = []
+    result = app.generate_multi(shots, "", False, 1536, 100, "fine", 3, progress=lambda v, desc="": seen.append(v))
+    assert calls == [(100, "fine"), (101, "fine"), (102, "fine")]
+    assert len({p.name for p in app.MESHES.glob("*.glb")}) == 3  # distinct files, none overwritten
+    assert "Gotowe warianty (3)" in result[2] and "seed 102" in result[2]
+    assert max(seen) < 1 and seen == sorted(seen)  # progress goes across all variants

@@ -14,7 +14,8 @@ from skimage import measure
 
 SUFFIXES = {".glb", ".gltf", ".obj", ".ply", ".stl"}
 SEAL_FRACTION = 0.08  # holes in the shell up to about 16% of the model size are closed
-RESOLUTIONS = {"Zgrubnie (128)": 128, "Standard (256)": 256, "Dokładnie (384)": 384}
+RESOLUTIONS = {"Zgrubnie (128)": 128, "Standard (256)": 256, "Dokładnie (384)": 384,
+               "Żywica (512)": 512, "Żywica maks. (600, ok. 7 min i 20 GB RAM)": 600}
 
 
 @dataclass

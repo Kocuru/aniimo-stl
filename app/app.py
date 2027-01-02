@@ -264,7 +264,7 @@ def preview_rig(shots, swap):
     return [(str(p), gallery.VIEW_LABELS[name]) for name, p in prepared.items()]
 
 
-def generate_multi(shots, url, swap, resolution, seed, progress=gr.Progress()):
+def generate_multi(shots, url, swap, resolution, seed, quality="standard", variants=1, progress=gr.Progress()):
     if not shots or not shots.get("_order"):
         raise gr.Error("Najpierw pobierz ujęcia w kroku 1.")
     missing = [gallery.VIEW_LABELS[v] for v in rig_views.RIG_VIEWS if v not in shots]
@@ -279,18 +279,32 @@ def generate_multi(shots, url, swap, resolution, seed, progress=gr.Progress()):
     progress(0.05, desc="Przygotowuję 4 ujęcia…")
     views = {v: Path(shots[v]) for v in shots.get("_order")}
     prepared = rig_views.prepare(views, DATA / "rig" / shots["_name"], swap_sides=swap)
-    progress(0.08, desc="Wysyłam ujęcia do ComfyUI…")
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = MESHES / f"{shots['_name']}-4views-{stamp}.glb"
-    s = int(seed) if int(seed) >= 0 else int.from_bytes(os.urandom(3), "big")
-    key = f"pixal3d_seconds_{int(resolution)}"
-    started = datetime.now()
-    path = comfy.generate(found, prepared, out, seed=s, resolution=int(resolution), progress=progress,
-                          expected_s=float(settings().get(key, 120 if int(resolution) <= 1024 else 240)))
-    took = (datetime.now() - started).total_seconds()
-    save_settings(**{key: round(took)})
+    n = max(1, min(8, int(variants or 1)))
+    quality = quality if quality in comfy.QUALITY_STEPS else "standard"
+    # a fixed seed gives repeatable variants: seed, seed + 1, ...; -1 gives random ones
+    seeds = [int(seed) + i if int(seed) >= 0 else int.from_bytes(os.urandom(3), "big") for i in range(n)]
+    key = f"pixal3d_seconds_{int(resolution)}" + ("" if quality == "standard" else f"_{quality}")
+    default_s = (120 if int(resolution) <= 1024 else 240) * (1 if quality == "standard" else 2)
+    done = []
+    for i, s in enumerate(seeds):
+        def part(value, desc="", i=i):
+            progress(0.08 + 0.87 * (i + value) / n, desc=f"Wariant {i + 1} z {n}: {desc}" if n > 1 else desc)
+        part(0, desc="Wysyłam ujęcia do ComfyUI…")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        out = MESHES / f"{shots['_name']}-4views-{stamp}-s{s}.glb"
+        started = datetime.now()
+        path = comfy.generate(found, prepared, out, seed=s, resolution=int(resolution), progress=part, quality=quality,
+                              expected_s=float(settings().get(key, default_s)))
+        took = (datetime.now() - started).total_seconds()
+        save_settings(**{key: round(took)})
+        done.append((path, s, took))
     progress(0.97, desc="Przygotowuję podgląd…")
-    return (view_of(path), str(path), f"Siatka z 4 ujęć gotowa: `{path.name}` (seed {s}, {int(took) // 60} min {int(took) % 60:02d} s)", str(path),
+    path = done[-1][0]
+    lines = [f"`{p.name}` (seed {s}, {int(t) // 60} min {int(t) % 60:02d} s)" for p, s, t in done]
+    msg = ("Siatka z 4 ujęć gotowa: " + lines[0] if n == 1 else
+           f"Gotowe warianty ({n}). Na podglądzie ostatni, pozostałe wybierz z listy zapisanych siatek:  \n"
+           + "  \n".join(f"- {line}" for line in lines))
+    return (view_of(path), str(path), msg, str(path),
             [(str(p), gallery.VIEW_LABELS[name]) for name, p in prepared.items()])
 
 
@@ -460,6 +474,11 @@ def build() -> gr.Blocks:
                                       label="Rozdzielczość siatki")
                     mv_seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
                     mv_swap = gr.Checkbox(False, label="Zamień lewo z prawem (gdy wyjdzie lustrzane odbicie)")
+                with gr.Row():
+                    mv_quality = gr.Radio([("Standard", "standard"), ("Bardzo dokładnie (2× więcej kroków, 2× dłużej)", "fine")],
+                                          value="standard", label="Jakość próbkowania")
+                    mv_variants = gr.Slider(1, 8, value=1, step=1, label="Liczba wariantów",
+                                            info="Każdy wariant z innym seedem. Wybierzesz najlepszy z listy zapisanych siatek.")
                 rig_view = gr.Gallery(label="Tak ujęcia trafią do Pixal3D (ta sama skala, czarne tło)", columns=4,
                                       height=200, object_fit="contain", allow_preview=False)
                 mv_btn = gr.Button("Generuj siatkę z 4 ujęć", variant="primary")
@@ -511,7 +530,7 @@ def build() -> gr.Blocks:
         mv_swap.change(preview_rig, [shots_state, mv_swap], rig_view)
         pixal_check.click(check_pixal, comfy_url, [comfy_url, pixal_msg, pixal_dl])
         pixal_dl.click(download_pixal, comfy_url, [pixal_msg, pixal_dl])
-        mv_btn.click(generate_multi, [shots_state, comfy_url, mv_swap, mv_res, mv_seed],
+        mv_btn.click(generate_multi, [shots_state, comfy_url, mv_swap, mv_res, mv_seed, mv_quality, mv_variants],
                      [mesh_view, mesh_file, gen_msg, mesh_state, rig_view]).then(
             lambda: gr.update(choices=saved_meshes()), None, saved)
         shots_view.select(on_shot_click, shots_state, [view, src_img])
