@@ -20,7 +20,7 @@ module.exports = {
       const local = info.local("start.js")
       const items = []
       if (local && local.url) {
-        items.push({ default: true, icon: "fa-solid fa-rocket", text: "Open Aniimo STL", href: local.url })
+        items.push({ default: true, icon: "fa-solid fa-rocket", text: "Open Aniimo STL", href: local.url + "?ts=" + Date.now() })
       }
       items.push({ default: !(local && local.url), icon: "fa-solid fa-terminal", text: "Terminal", href: "start.js" })
       return items
@@ -31,10 +31,12 @@ module.exports = {
     if (running.reset) {
       return [{ default: true, icon: "fa-solid fa-terminal", text: "Resetting", href: "reset.js" }]
     }
+    // ?ts= makes Pinokio run the script anew instead of reopening the last (finished) terminal,
+    // e.g. when it jumps to the default item right after Update finishes (same trick as UltraTex-Pinokio)
     return [
-      { default: true, icon: "fa-solid fa-power-off", text: "Start", href: "start.js" },
-      { icon: "fa-solid fa-plug", text: "Update", href: "update.js" },
-      { icon: "fa-solid fa-plug", text: "Install", href: "install.js" },
+      { default: true, icon: "fa-solid fa-power-off", text: "Start", href: "start.js?ts=" + Date.now() },
+      { icon: "fa-solid fa-plug", text: "Update", href: "update.js?ts=" + Date.now() },
+      { icon: "fa-solid fa-plug", text: "Install", href: "install.js?ts=" + Date.now() },
       { icon: "fa-regular fa-circle-xmark", text: "Reset", href: "reset.js",
         confirm: "Remove the Python env? Downloaded shots, meshes and STL files in app/data are kept." },
     ]
