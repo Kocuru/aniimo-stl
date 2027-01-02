@@ -1,9 +1,11 @@
 """Stand-in for ComfyUI: /system_stats, /object_info, /internal/folder_paths, /upload/image, /prompt,
-/history, /view. Runs a 'prompt' instantly and returns a box GLB. python tests/fake_comfy.py [port]
+/history, /view. A 'prompt' returns a box GLB after --delay seconds (default 0).
+python tests/fake_comfy.py [port] [--delay N] [--no-models]
 """
 import json
 import sys
 import tempfile
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +17,7 @@ ROOT = Path(tempfile.gettempdir()) / "fake-comfy"
 MODELS = ROOT / "models"
 PROMPTS = {}
 HAVE_MODELS = "--no-models" not in sys.argv
+DELAY = float(sys.argv[sys.argv.index("--delay") + 1]) if "--delay" in sys.argv else 0.0
 
 
 def object_info():
@@ -49,7 +52,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {k: [str(MODELS / k)] for k in ("diffusion_models", "clip_vision", "vae")})
         if u.path.startswith("/history/"):
             pid = u.path.rsplit("/", 1)[1]
-            return self.send(200, {pid: PROMPTS[pid]} if pid in PROMPTS else {})
+            ready = pid in PROMPTS and time.time() >= PROMPTS[pid].get("_ready", 0)
+            return self.send(200, {pid: {k: v for k, v in PROMPTS[pid].items() if k != "_ready"}} if ready else {})
         if u.path == "/view":
             q = parse_qs(u.query)
             return self.send(200, (ROOT / "output" / q["subfolder"][0] / q["filename"][0]).read_bytes(), "model/gltf-binary")
@@ -73,12 +77,13 @@ class H(BaseHTTPRequestHandler):
             out = ROOT / "output" / "aniimo-stl"
             out.mkdir(parents=True, exist_ok=True)
             trimesh.creation.box([0.8, 0.5, 0.4]).export(out / "pixal3d_00001_.glb")
-            PROMPTS[pid] = {"status": {"status_str": "success", "completed": True},
+            PROMPTS[pid] = {"status": {"status_str": "success", "completed": True}, "_ready": time.time() + DELAY,
                             "outputs": {"save": {"3d": [{"filename": "pixal3d_00001_.glb", "subfolder": "aniimo-stl", "type": "output"}]}}}
             return self.send(200, {"prompt_id": pid})
         self.send(404, {"error": "not found"})
 
 
 if __name__ == "__main__":
-    port = int(next((a for a in sys.argv[1:] if a.isdigit()), "8199"))
+    args = [a for i, a in enumerate(sys.argv[1:], 1) if sys.argv[i - 1] != "--delay"]
+    port = int(next((a for a in args if a.isdigit()), "8199"))
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

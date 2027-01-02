@@ -120,6 +120,24 @@ def test_preview_is_light_and_cached(tmp_path):
     assert mesh.preview(src, tmp_path / "p.glb", target_faces=5000).stat().st_mtime == stamp  # cached
 
 
+def test_progress_is_called_even_though_gradio_progress_is_falsy(tmp_path, monkeypatch):
+    """gr.Progress defines __len__ (0), so `if progress:` silently skipped every update (a real bug)."""
+    from io import BytesIO
+    from PIL import Image
+    buf = BytesIO()
+    Image.new("RGBA", (4, 4)).save(buf, "WEBP")
+    monkeypatch.setattr(gallery, "get", lambda url, timeout=60: buf.getvalue())
+
+    class FalsyProgress(list):
+        def __call__(self, value, desc=""):
+            self.append(desc)
+    progress = FalsyProgress()
+    assert not progress
+    (sp,) = gallery.parse_species(DATA)
+    gallery.download_shots(sp, sp.forms[0], "normal", tmp_path, delay=0, progress=progress)
+    assert len(progress) == 5
+
+
 def test_glb_path(tmp_path):
     glb = tmp_path / "x.glb"
     glb.write_bytes(b"x")

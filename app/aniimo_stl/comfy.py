@@ -127,7 +127,7 @@ def download_models(url: str, folders, progress=None) -> list[Path]:
                     for chunk in r.iter_bytes(1 << 20):
                         fh.write(chunk)
                         have += len(chunk)
-                        if progress and total:
+                        if progress is not None and total:
                             progress(have / total, desc=f"Pobieram {file}: {have / 2**30:.1f} / {total / 2**30:.1f} GB")
         part.replace(target)
         done.append(target)
@@ -271,7 +271,7 @@ def _take_result(base: str, item: dict, out: Path, output_dir: Path | None) -> P
 
 
 def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolution: int = 1024,
-             fov: float = 20.0, progress=None, timeout: float = 3600) -> Path:
+             fov: float = 20.0, progress=None, timeout: float = 3600, expected_s: float = 180) -> Path:
     """Upload the prepared views, run the workflow, move (or download) the GLB to ``out``.
 
     ComfyUI's own copy of the result and the uploaded views are removed afterwards, so nothing is
@@ -279,12 +279,12 @@ def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolu
     base = url.rstrip("/")
     names = {rig: upload(base, p) for rig, p in views.items()}
     try:
-        return _run(base, names, out, seed, resolution, fov, progress, timeout)
+        return _run(base, names, out, seed, resolution, fov, progress, timeout, expected_s)
     finally:
         _cleanup_inputs(comfy_dirs(base)[1], names.values())
 
 
-def _run(base, names, out, seed, resolution, fov, progress, timeout) -> Path:
+def _run(base, names, out, seed, resolution, fov, progress, timeout, expected_s) -> Path:
     wf = workflow(names, seed=seed, resolution=resolution, fov=fov)
     r = httpx.post(f"{base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex}, timeout=60)
     if r.status_code != 200:
@@ -294,11 +294,14 @@ def _run(base, names, out, seed, resolution, fov, progress, timeout) -> Path:
     while time.time() - started < timeout:
         time.sleep(2)
         hist = httpx.get(f"{base}/history/{prompt_id}", timeout=30).json().get(prompt_id)
-        if progress:
+        if progress is not None:
             elapsed = int(time.time() - started)
             where = "czeka w kolejce ComfyUI" if _queued(base, prompt_id) else "Pixal3D liczy siatkę na karcie"
-            # no real progress from the history API: a slow, capped estimate so the bar moves
-            progress(min(0.95, 0.1 + elapsed / 600), desc=f"{where}… {elapsed // 60} min {elapsed % 60:02d} s")
+            # the history API gives no real progress: estimate from the previous run at this resolution
+            left = max(0, int(expected_s - elapsed))
+            eta = f", zostało około {left // 60} min {left % 60:02d} s" if left else ", zaraz koniec"
+            progress(min(0.95, 0.1 + 0.85 * elapsed / max(expected_s, 1)),
+                     desc=f"{where}… {elapsed // 60} min {elapsed % 60:02d} s{eta}")
         if not hist:
             continue
         status = hist.get("status") or {}

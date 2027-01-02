@@ -119,7 +119,7 @@ def download_shots(species: Species, form: Form, look: str, root: Path, spin: bo
     saved = skipped = missing = 0
     shots: dict[str, Path] = {}
     for n, (label, url, target) in enumerate(jobs):
-        if progress:
+        if progress is not None:
             progress((n + 1) / len(jobs), desc=f"Pobieram {label}")
         if not target.exists():
             try:

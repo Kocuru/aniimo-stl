@@ -14,7 +14,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from aniimo_stl import comfy, gallery, mesh, trellis
+from aniimo_stl import comfy, gallery, mesh, monitor, trellis
 from aniimo_stl import views as rig_views
 
 ROOT = Path(__file__).resolve().parent
@@ -283,9 +283,14 @@ def generate_multi(shots, url, swap, resolution, seed, progress=gr.Progress()):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out = MESHES / f"{shots['_name']}-4views-{stamp}.glb"
     s = int(seed) if int(seed) >= 0 else int.from_bytes(os.urandom(3), "big")
-    path = comfy.generate(found, prepared, out, seed=s, resolution=int(resolution), progress=progress)
+    key = f"pixal3d_seconds_{int(resolution)}"
+    started = datetime.now()
+    path = comfy.generate(found, prepared, out, seed=s, resolution=int(resolution), progress=progress,
+                          expected_s=float(settings().get(key, 120 if int(resolution) <= 1024 else 240)))
+    took = (datetime.now() - started).total_seconds()
+    save_settings(**{key: round(took)})
     progress(0.97, desc="Przygotowuję podgląd…")
-    return (view_of(path), str(path), f"Siatka z 4 ujęć gotowa: `{path.name}` (seed {s})", str(path),
+    return (view_of(path), str(path), f"Siatka z 4 ujęć gotowa: `{path.name}` (seed {s}, {int(took) // 60} min {int(took) % 60:02d} s)", str(path),
             [(str(p), gallery.VIEW_LABELS[name]) for name, p in prepared.items()])
 
 
@@ -409,9 +414,11 @@ def build() -> gr.Blocks:
         startup = f"{len(choices)} Aniimo w galerii."
     except OSError as e:
         choices, startup = [], f"Nie udało się pobrać listy Aniimo ({e}). Sprawdź internet i kliknij „Odśwież listę”."
-    with gr.Blocks(title="Aniimo STL", head=DROP_JS, css=".hidden-drop { display: none !important; }") as demo:
+    with gr.Blocks(title="Aniimo STL", head=DROP_JS, css=".hidden-drop { display: none !important; }" + monitor.CSS) as demo:
         gr.Markdown("# Aniimo STL\nUjęcia z [galerii aniimotools.dev](https://aniimotools.dev/gallery/) → siatka z TRELLIS → STL do druku. "
                     f"Modele należą do twórców gry Aniimo: tylko na własny użytek. · wersja `{app_version()}`")
+        usage = gr.HTML(monitor.html())
+        gr.Timer(2).tick(monitor.html, None, usage, show_progress="hidden", queue=False)
         shots_state = gr.State({})
         mesh_state = gr.State(None)
         drop_url = gr.Textbox(elem_id="drop-url", container=False, elem_classes="hidden-drop")

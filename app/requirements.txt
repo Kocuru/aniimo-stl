@@ -1,6 +1,7 @@
 gradio==5.49.1
 gradio_client
 httpx
+psutil
 pillow
 numpy
 scipy
