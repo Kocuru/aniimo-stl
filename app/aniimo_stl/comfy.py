@@ -7,6 +7,7 @@ of the official template 'Pixal3D: Multi Views to 3D' (Comfy-Org/workflow_templa
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import time
 import urllib.parse
@@ -32,6 +33,9 @@ LOADERS = {"diffusion_models": ("UNETLoader", "unet_name"), "clip_vision": ("CLI
 
 class ComfyError(RuntimeError):
     pass
+
+
+SUBFOLDER = "aniimo-stl"  # where SaveGLB writes in ComfyUI's output folder; only files here are moved
 
 
 # --- finding ComfyUI -----------------------------------------------------------------------------------
@@ -163,7 +167,7 @@ def workflow(images: dict[str, str], seed: int = 42, resolution: int = 1024, fov
             "model": ["sh_model", 0], "positive": ["upsample", 0], "negative": ["upsample", 1], "latent_image": ["upsample", 2],
             "seed": int(seed), "steps": 12, "cfg": 7.5, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}},
         "decode": {"class_type": "VaeDecodeShapeTrellis", "inputs": {"samples": ["hr_sample", 0], "vae": ["vae", 0]}},
-        "save": {"class_type": "SaveGLB", "inputs": {"mesh": ["decode", 0], "filename_prefix": "aniimo-stl/pixal3d"}},
+        "save": {"class_type": "SaveGLB", "inputs": {"mesh": ["decode", 0], "filename_prefix": f"{SUBFOLDER}/pixal3d"}},
     }
     for rig, name in images.items():
         wf[f"load_{rig}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
@@ -207,11 +211,80 @@ def _queued(base: str, prompt_id: str) -> bool:
     return any(len(item) > 1 and item[1] == prompt_id for item in q.get("queue_pending") or [])
 
 
+def comfy_dirs(url: str) -> tuple[Path | None, Path | None]:
+    """ComfyUI's output and input folders on this machine, or None when they cannot be found.
+
+    The app runs next to ComfyUI, so the result can be moved instead of copied. The folders come from
+    ComfyUI's command line (--output-directory / --input-directory / --base-directory) or sit next to its
+    models folder, as in a default install."""
+    try:
+        argv = (_get(url, "/system_stats").get("system") or {}).get("argv") or []
+        root = model_dir(url, "vae").parent.parent
+    except (httpx.HTTPError, ComfyError, ValueError):
+        return None, None
+
+    def arg(name):
+        return Path(argv[argv.index(name) + 1]) if name in argv and argv.index(name) + 1 < len(argv) else None
+    base = arg("--base-directory") or root
+    out, inp = arg("--output-directory") or base / "output", arg("--input-directory") or base / "input"
+    return (out if out.is_dir() else None), (inp if inp.is_dir() else None)
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(folder.resolve())
+    except OSError:
+        return False
+
+
+def _cleanup_inputs(input_dir: Path | None, names) -> None:
+    """Remove the view images this app uploaded to ComfyUI's input folder (only our own files)."""
+    for name in names if input_dir else []:
+        p = input_dir / name
+        if p.name.startswith("aniimo-stl-") and _inside(p, input_dir):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _take_result(base: str, item: dict, out: Path, output_dir: Path | None) -> Path:
+    """Move ComfyUI's saved GLB to ``out`` when it is on this machine (no second copy), else download it."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    local = output_dir / item.get("subfolder", "") / item["filename"] if output_dir else None
+    if local and local.is_file() and _inside(local, output_dir / SUBFOLDER):
+        shutil.move(str(local), str(out))
+        return out
+    q = urllib.parse.urlencode({"filename": item["filename"], "subfolder": item.get("subfolder", ""),
+                                "type": item.get("type", "output")})
+    data = httpx.get(f"{base}/view?{q}", timeout=600)
+    data.raise_for_status()
+    part = out.with_suffix(out.suffix + ".part")
+    part.write_bytes(data.content)
+    expected = int(data.headers.get("Content-Length") or 0)
+    if expected and part.stat().st_size != expected:
+        part.unlink()
+        raise ComfyError(f"Pobieranie siatki z ComfyUI przerwane ({len(data.content)} z {expected} bajtów). "
+                         f"Plik jest w ComfyUI: output/{item.get('subfolder', '')}/{item['filename']}")
+    part.replace(out)
+    return out
+
+
 def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolution: int = 1024,
              fov: float = 20.0, progress=None, timeout: float = 3600) -> Path:
-    """Upload the prepared views, run the workflow, copy the GLB to ``out``."""
+    """Upload the prepared views, run the workflow, move (or download) the GLB to ``out``.
+
+    ComfyUI's own copy of the result and the uploaded views are removed afterwards, so nothing is
+    stored twice."""
     base = url.rstrip("/")
     names = {rig: upload(base, p) for rig, p in views.items()}
+    try:
+        return _run(base, names, out, seed, resolution, fov, progress, timeout)
+    finally:
+        _cleanup_inputs(comfy_dirs(base)[1], names.values())
+
+
+def _run(base, names, out, seed, resolution, fov, progress, timeout) -> Path:
     wf = workflow(names, seed=seed, resolution=resolution, fov=fov)
     r = httpx.post(f"{base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex}, timeout=60)
     if r.status_code != 200:
@@ -235,18 +308,5 @@ def generate(url: str, views: dict[str, Path], out: Path, seed: int = 42, resolu
             item = next(_saved_files(hist.get("outputs")), None)
             if not item:
                 raise ComfyError("ComfyUI skończył, ale nie zapisał siatki.")
-            q = urllib.parse.urlencode({"filename": item["filename"], "subfolder": item.get("subfolder", ""),
-                                        "type": item.get("type", "output")})
-            data = httpx.get(f"{base}/view?{q}", timeout=600)
-            data.raise_for_status()
-            out.parent.mkdir(parents=True, exist_ok=True)
-            part = out.with_suffix(out.suffix + ".part")
-            part.write_bytes(data.content)
-            expected = int(data.headers.get("Content-Length") or 0)
-            if expected and part.stat().st_size != expected:
-                part.unlink()
-                raise ComfyError(f"Pobieranie siatki z ComfyUI przerwane ({len(data.content)} z {expected} bajtów). "
-                                 f"Plik jest w ComfyUI: output/{item.get('subfolder', '')}/{item['filename']}")
-            part.replace(out)
-            return out
+            return _take_result(base, item, out, comfy_dirs(base)[0])
     raise ComfyError("Przekroczony czas oczekiwania na ComfyUI.")

@@ -41,7 +41,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/system_stats":
-            return self.send(200, {"system": {"comfyui_version": "0.99.0-fake"}, "devices": [{"vram_total": 10 * 2**30}]})
+            return self.send(200, {"system": {"comfyui_version": "0.99.0-fake", "argv": ["main.py"]},
+                                   "devices": [{"vram_total": 10 * 2**30}]})
         if u.path == "/object_info":
             return self.send(200, object_info())
         if u.path == "/internal/folder_paths":
@@ -58,7 +59,12 @@ class H(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         if self.path == "/upload/image":
-            return self.send(200, {"name": "uploaded.png", "subfolder": "", "type": "input"})
+            import re
+            name = re.search(rb'filename="([^"]+)"', body).group(1).decode()
+            start = body.index(b"\r\n\r\n") + 4
+            (ROOT / "input").mkdir(parents=True, exist_ok=True)
+            (ROOT / "input" / name).write_bytes(body[start:body.rindex(b"\r\n--")])
+            return self.send(200, {"name": name, "subfolder": "", "type": "input"})
         if self.path == "/prompt":
             prompt = json.loads(body)["prompt"]
             if "Pixal3DMultiViewConditioning" not in {n["class_type"] for n in prompt.values()}:
