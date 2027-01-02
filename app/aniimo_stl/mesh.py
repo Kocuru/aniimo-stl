@@ -53,12 +53,34 @@ def load_geometry(path: Path) -> trimesh.Trimesh:
     return trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=True)
 
 
-def voxel_remesh(mesh: trimesh.Trimesh, resolution: int) -> trimesh.Trimesh:
+def _morph(grid: np.ndarray, close_vox: float, open_vox: float) -> np.ndarray:
+    """Closing (seal small gaps) -> fill inner holes -> opening (remove parts thinner than 2*open_vox).
+
+    Uses distance transforms, so a radius costs the same time whatever its size."""
+    from scipy import ndimage
+    g = grid
+    if close_vox > 0:
+        dilated = g | (ndimage.distance_transform_edt(~g) <= close_vox)
+        g = ndimage.distance_transform_edt(dilated) > close_vox
+    g = ndimage.binary_fill_holes(g)
+    if open_vox > 0:
+        eroded = ndimage.distance_transform_edt(g) > open_vox
+        if not eroded.any():
+            raise ValueError("„Usuń drobne detale” jest za duże: nic nie zostało z bryły. Zmniejsz wartość.")
+        g = eroded | (ndimage.distance_transform_edt(~eroded) <= open_vox)
+    return g
+
+
+def voxel_remesh(mesh: trimesh.Trimesh, resolution: int, mm_per_unit: float = 0.0,
+                 remove_detail_mm: float = 0.0) -> trimesh.Trimesh:
     pitch = float(mesh.extents.max()) / resolution
     vox = mesh.voxelized(pitch).fill()
-    grid = np.pad(vox.matrix, 1).astype(np.float32)
-    verts, faces, _, _ = measure.marching_cubes(grid, level=0.5)
-    verts = (verts - 1) * pitch + vox.translation
+    open_vox = remove_detail_mm / (pitch * mm_per_unit) if remove_detail_mm and mm_per_unit else 0.0
+    margin = int(np.ceil(max(1.5, open_vox))) + 2
+    grid = np.pad(vox.matrix.astype(bool), margin)
+    grid = _morph(grid, close_vox=1.5, open_vox=open_vox)
+    verts, faces, _, _ = measure.marching_cubes(grid.astype(np.float32), level=0.5)
+    verts = (verts - margin) * pitch + vox.translation
     return trimesh.Trimesh(vertices=verts, faces=faces, process=True)
 
 
@@ -74,17 +96,20 @@ def keep_parts(mesh: trimesh.Trimesh, largest_only: bool) -> tuple[trimesh.Trime
 
 
 def to_stl(src: Path, out: Path, height_mm: float = 80, resolution: int = 256, remesh: bool = True,
-           smooth: int = 10, y_up: bool = True, largest_only: bool = True) -> StlResult:
+           smooth: int = 10, y_up: bool = True, largest_only: bool = True, remove_detail_mm: float = 0.0) -> StlResult:
     if not 1 <= height_mm <= 1000:
         raise ValueError("Wysokość musi być w zakresie 1–1000 mm")
     if not 32 <= resolution <= 600:
         raise ValueError("Szczegółowość musi być w zakresie 32–600")
+    if not 0 <= remove_detail_mm <= 10:
+        raise ValueError("„Usuń drobne detale” musi być w zakresie 0–10 mm")
     mesh = load_geometry(src)
     faces_in = len(mesh.faces)
     if y_up:
         mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
     if remesh:
-        mesh = voxel_remesh(mesh, resolution)
+        mesh = voxel_remesh(mesh, resolution, mm_per_unit=height_mm / float(mesh.extents[2]),
+                            remove_detail_mm=remove_detail_mm)
     mesh, dropped = keep_parts(mesh, largest_only)
     if smooth:
         trimesh.smoothing.filter_taubin(mesh, iterations=smooth)

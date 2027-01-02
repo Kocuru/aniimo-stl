@@ -80,6 +80,35 @@ def test_to_stl_validation(tmp_path):
         mesh.to_stl(_yup_glb(tmp_path / "m.glb"), tmp_path / "m.stl", height_mm=0)
 
 
+def test_remove_detail_strips_fur_keeps_body(tmp_path):
+    rng = np.random.default_rng(1)
+    body = trimesh.creation.icosphere(subdivisions=3, radius=0.5)
+    horn = trimesh.creation.cone(radius=0.08, height=0.4).apply_translation([0, 0, 0.45])  # 0.16 wide: survives
+    hairs = []
+    for _ in range(150):  # 0.006 thick, 0.25 long strands sticking out of the surface
+        d = rng.normal(size=3)
+        d /= np.linalg.norm(d)
+        h = trimesh.creation.cylinder(radius=0.003, height=0.25)
+        h.apply_transform(trimesh.geometry.align_vectors([0, 0, 1], d))
+        h.apply_translation(d * 0.6)
+        hairs.append(h)
+    src = tmp_path / "furry.glb"
+    trimesh.Scene([body, horn, *hairs]).export(src)
+    kw = dict(height_mm=80, resolution=160, y_up=False, smooth=5)
+    furry = mesh.to_stl(src, tmp_path / "a.stl", remove_detail_mm=0, **kw)
+    clean = mesh.to_stl(src, tmp_path / "b.stl", remove_detail_mm=1.0, **kw)
+    assert clean.watertight and clean.volume_cm3 > 0
+    # hairs make the bounding box much wider than the body; without them it shrinks to the body
+    assert furry.size_mm[0] > clean.size_mm[0] * 1.15
+    # the horn (about 5 mm wide at this scale) stays: the model is still taller than it is wide
+    assert clean.size_mm[2] > clean.size_mm[0] * 1.1
+
+
+def test_remove_detail_too_big(tmp_path):
+    with pytest.raises(ValueError, match="za duże"):
+        mesh.to_stl(_yup_glb(tmp_path / "m.glb"), tmp_path / "m.stl", height_mm=10, resolution=64, remove_detail_mm=9)
+
+
 def test_glb_path(tmp_path):
     glb = tmp_path / "x.glb"
     glb.write_bytes(b"x")
