@@ -12,7 +12,8 @@ from pathlib import Path
 
 import gradio as gr
 
-from aniimo_stl import gallery, mesh, trellis
+from aniimo_stl import comfy, gallery, mesh, trellis
+from aniimo_stl import views as rig_views
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("ANIIMO_STL_DATA", ROOT / "data"))
@@ -209,6 +210,81 @@ def generate(image, shots, view, url, vram, faces, seed, progress=gr.Progress())
     return str(path), str(path), f"Siatka gotowa: `{path.name}`  \n{status}", str(path)
 
 
+# --- step 2b: Pixal3D multi-view (4 shots) --------------------------------------------------------------
+
+def _app_port() -> int:
+    return int(os.environ.get("ANIIMO_STL_PORT", "7890"))
+
+
+def check_pixal(url, progress=gr.Progress()):
+    progress(None, desc="Szukam ComfyUI…")
+    found = comfy.find_url(url or None, skip_ports={_app_port()})
+    if not found:
+        return url, ("Nie widzę ComfyUI. Uruchom w Pinokio „Trellis2 + UltraTex” i wklej tu adres z przycisku "
+                     "„Open ComfyUI”."), gr.update(visible=False)
+    save_settings(comfy_url=found)
+    try:
+        info = comfy.check(found)
+    except Exception as e:  # noqa: BLE001
+        return found, f"ComfyUI pod `{found}` nie odpowiada poprawnie: {e}", gr.update(visible=False)
+    lines = [f"ComfyUI `{found}`, wersja {info['version']}, karta {info['vram_gb']} GB VRAM."]
+    if not info["node"]:
+        lines.append("**Ta wersja ComfyUI nie ma węzła Pixal3D Multi-View** (jest od 0.34.0). "
+                     "Trzeba zaktualizować ComfyUI w aplikacji Trellis2 + UltraTex.")
+        return found, "  \n".join(lines), gr.update(visible=False)
+    if info["missing"]:
+        size = sum(comfy.MODELS[f][2] for f in info["missing"])
+        lines.append(f"Brakuje modeli ({size:.1f} GB): " + ", ".join(f"`{n}`" for n in info["missing"].values()) +
+                     ". Kliknij „Pobierz modele Pixal3D”.")
+        return found, "  \n".join(lines), gr.update(visible=True)
+    lines.append("Pixal3D Multi-View gotowy.")
+    return found, "  \n".join(lines), gr.update(visible=False)
+
+
+def download_pixal(url, progress=gr.Progress()):
+    found = comfy.find_url(url or None, skip_ports={_app_port()})
+    if not found:
+        raise gr.Error("Nie widzę ComfyUI.")
+    info = comfy.check(found)
+    comfy.download_models(found, list(info["missing"]), progress=progress)
+    after = comfy.check(found)
+    if after["missing"]:
+        return ("Modele pobrane, ale ComfyUI ich jeszcze nie widzi. Zatrzymaj i uruchom ponownie "
+                "Trellis2 + UltraTex w Pinokio, potem „Sprawdź Pixal3D”."), gr.update(visible=True)
+    return "Modele Pixal3D pobrane i widoczne w ComfyUI.", gr.update(visible=False)
+
+
+def preview_rig(shots, swap):
+    if not shots or not shots.get("_order"):
+        return []
+    views = {v: Path(shots[v]) for v in shots.get("_order")}
+    prepared = rig_views.prepare(views, DATA / "rig" / shots["_name"], swap_sides=swap)
+    return [(str(p), gallery.VIEW_LABELS[name]) for name, p in prepared.items()]
+
+
+def generate_multi(shots, url, swap, resolution, seed, progress=gr.Progress()):
+    if not shots or not shots.get("_order"):
+        raise gr.Error("Najpierw pobierz ujęcia w kroku 1.")
+    missing = [gallery.VIEW_LABELS[v] for v in rig_views.RIG_VIEWS if v not in shots]
+    if missing:
+        raise gr.Error("Brakuje ujęć: " + ", ".join(missing))
+    found = comfy.find_url(url or None, skip_ports={_app_port()})
+    if not found:
+        raise gr.Error("ComfyUI nie odpowiada. Uruchom Trellis2 + UltraTex i kliknij „Sprawdź Pixal3D”.")
+    info = comfy.check(found)
+    if not info["node"] or info["missing"]:
+        raise gr.Error("Pixal3D nie jest gotowy. Kliknij „Sprawdź Pixal3D”.")
+    progress(0.05, desc="Przygotowuję 4 ujęcia…")
+    views = {v: Path(shots[v]) for v in shots.get("_order")}
+    prepared = rig_views.prepare(views, DATA / "rig" / shots["_name"], swap_sides=swap)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = MESHES / f"{shots['_name']}-4views-{stamp}.glb"
+    s = int(seed) if int(seed) >= 0 else int.from_bytes(os.urandom(3), "big")
+    path = comfy.generate(found, prepared, out, seed=s, resolution=int(resolution), progress=progress)
+    return (str(path), str(path), f"Siatka z 4 ujęć gotowa: `{path.name}` (seed {s})", str(path),
+            [(str(p), gallery.VIEW_LABELS[name]) for name, p in prepared.items()])
+
+
 def use_uploaded(file):
     if not file:
         return gr.update(), gr.update(), "", None
@@ -272,20 +348,38 @@ def build() -> gr.Blocks:
         shots_view = gr.Gallery(label="Ujęcia (kliknij, żeby wysłać do kroku 2, albo przeciągnij)", columns=5,
                                 height=260, object_fit="contain", allow_preview=False)
 
-        gr.Markdown("## 2 · Siatka z TRELLIS")
-        with gr.Row():
-            with gr.Column(scale=1):
-                src_img = gr.Image(type="filepath", image_mode="RGBA", sources=["upload", "clipboard"], height=300,
-                                   label="Obraz dla TRELLIS: przeciągnij ujęcie albo własny obrazek", elem_id="src-img")
-            with gr.Column(scale=2):
-                view = gr.Radio([(gallery.VIEW_LABELS[v], v) for v in gallery.VIEWS], value="threequarter",
-                                label="Ujęcie z kroku 1 (najlepiej trzy czwarte albo przód)")
-                vram = gr.Radio([("Low VRAM (8–12 GB)", "low"), ("High VRAM (16 GB+)", "high")], value="low", label="Tryb")
-                faces = gr.Slider(50_000, 700_000, value=250_000, step=10_000, label="Liczba ścian")
-                seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
-        with gr.Row():
-            gen_btn = gr.Button("Generuj siatkę w TRELLIS", variant="primary")
-            upload = gr.File(label="…albo wczytaj gotową siatkę 3D (GLB/OBJ/PLY/STL)", height=90)
+        gr.Markdown("## 2 · Siatka 3D")
+        with gr.Tabs():
+            with gr.Tab("4 ujęcia (Pixal3D Multi-View)"):
+                gr.Markdown("Przód, lewo, tył i prawo z kroku 1 idą naraz do Pixal3D w ComfyUI aplikacji Trellis2 + UltraTex. "
+                            "Tył i boki są odtwarzane z prawdziwych ujęć, a nie zgadywane.")
+                with gr.Row():
+                    comfy_url = gr.Textbox(settings().get("comfy_url", ""), label="Adres ComfyUI (pusty = znajdź sam)",
+                                           placeholder="http://127.0.0.1:…", scale=4)
+                    pixal_check = gr.Button("Sprawdź Pixal3D", scale=1)
+                pixal_msg = gr.Markdown()
+                pixal_dl = gr.Button("Pobierz modele Pixal3D (około 7 GB)", visible=False)
+                with gr.Row():
+                    mv_res = gr.Radio([("1024 (szybciej, mniej VRAM)", 1024), ("1536 (więcej detali)", 1536)], value=1024,
+                                      label="Rozdzielczość siatki")
+                    mv_seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
+                    mv_swap = gr.Checkbox(False, label="Zamień lewo z prawem (gdy wyjdzie lustrzane odbicie)")
+                rig_view = gr.Gallery(label="Tak ujęcia trafią do Pixal3D (ta sama skala, czarne tło)", columns=4,
+                                      height=200, object_fit="contain", allow_preview=False)
+                mv_btn = gr.Button("Generuj siatkę z 4 ujęć", variant="primary")
+            with gr.Tab("Jedno ujęcie (TRELLIS.2)"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        src_img = gr.Image(type="filepath", image_mode="RGBA", sources=["upload", "clipboard"], height=300,
+                                           label="Obraz dla TRELLIS: przeciągnij ujęcie albo własny obrazek", elem_id="src-img")
+                    with gr.Column(scale=2):
+                        view = gr.Radio([(gallery.VIEW_LABELS[v], v) for v in gallery.VIEWS], value="threequarter",
+                                        label="Ujęcie z kroku 1 (najlepiej trzy czwarte albo przód)")
+                        vram = gr.Radio([("Low VRAM (8–12 GB)", "low"), ("High VRAM (16 GB+)", "high")], value="low", label="Tryb")
+                        faces = gr.Slider(50_000, 700_000, value=250_000, step=10_000, label="Liczba ścian")
+                        seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
+                gen_btn = gr.Button("Generuj siatkę w TRELLIS", variant="primary")
+        upload = gr.File(label="…albo wczytaj gotową siatkę 3D (GLB/OBJ/PLY/STL)", height=90)
         gen_msg = gr.Markdown()
         with gr.Row():
             mesh_view = gr.Model3D(label="Siatka", height=380)
@@ -309,7 +403,13 @@ def build() -> gr.Blocks:
         sp.change(on_species, sp, [form, look])
         form.change(on_form, [sp, form], [look])
         refresh.click(refresh_species, None, [sp, dl_msg])
-        dl_btn.click(download, [sp, form, look, spin], [shots_view, dl_msg, shots_state, view, src_img])
+        dl_btn.click(download, [sp, form, look, spin], [shots_view, dl_msg, shots_state, view, src_img]).then(
+            preview_rig, [shots_state, mv_swap], rig_view)
+        mv_swap.change(preview_rig, [shots_state, mv_swap], rig_view)
+        pixal_check.click(check_pixal, comfy_url, [comfy_url, pixal_msg, pixal_dl])
+        pixal_dl.click(download_pixal, comfy_url, [pixal_msg, pixal_dl])
+        mv_btn.click(generate_multi, [shots_state, comfy_url, mv_swap, mv_res, mv_seed],
+                     [mesh_view, mesh_file, gen_msg, mesh_state, rig_view])
         shots_view.select(on_shot_click, shots_state, [view, src_img])
         drop_url.input(on_shot_drop, [shots_state, drop_url], [view, src_img])
         view.input(on_view, [shots_state, view], src_img)
