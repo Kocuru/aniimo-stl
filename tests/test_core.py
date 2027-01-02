@@ -138,6 +138,42 @@ def test_progress_is_called_even_though_gradio_progress_is_falsy(tmp_path, monke
     assert len(progress) == 5
 
 
+def _pixal_like(path):
+    """Like a Pixal3D mesh: an open, holey body shell, a zero-thickness cape sheet and loose specks."""
+    body = trimesh.creation.icosphere(subdivisions=4, radius=0.5)
+    centers = body.triangles_center
+    rng = np.random.default_rng(3)
+    holes = rng.normal(size=(12, 3))
+    holes = holes / np.linalg.norm(holes, axis=1)[:, None] * 0.5
+    keep = np.min(np.linalg.norm(centers[:, None] - holes[None], axis=2), axis=1) > 0.09  # 12 holes ~0.18 wide
+    body.update_faces(keep)
+    cape = trimesh.creation.box([0.9, 0.001, 0.7]).apply_translation([0, -0.62, -0.1])  # a sheet, 0.001 thick
+    cape.faces = cape.faces[np.abs(cape.face_normals[:, 1]) > 0.9]  # keep only the two big sides: no thickness
+    collar = trimesh.creation.box([0.5, 0.35, 0.001]).apply_translation([0, -0.45, 0.2])  # ties the cape to the neck
+    collar.faces = collar.faces[np.abs(collar.face_normals[:, 2]) > 0.9]
+    dirs = rng.normal(size=(40, 3))
+    dirs[:, 1] = np.abs(dirs[:, 1])  # loose specks floating behind the model, away from the body and the cape
+    specks = [trimesh.creation.icosphere(subdivisions=1, radius=0.01).apply_translation(p)
+              for p in dirs / np.linalg.norm(dirs, axis=1)[:, None] * 0.8]
+    trimesh.Scene([body, cape, collar, *specks]).export(path)
+    return path
+
+
+def test_open_pixal_like_mesh_becomes_solid_with_cape(tmp_path):
+    src = _pixal_like(tmp_path / "p.glb")
+    res = mesh.to_stl(src, tmp_path / "p.stl", height_mm=80, resolution=200, y_up=False, smooth=5,
+                      remove_detail_mm=0.6, min_wall_mm=1.0)
+    out = trimesh.load(res.path)
+    assert res.watertight
+    # the cape (0.62 in front of a 1.0-wide body, about 50 mm at this scale) must survive: the model stays deep
+    assert res.size_mm[1] > 0.8 * 80 * (0.62 + 0.5) / 1.0
+    # the body must be there as a solid, not a few blobs: volume close to a sphere of radius 0.5 (scaled)
+    scale = 80 / 1.0
+    sphere_cm3 = 4 / 3 * np.pi * (0.5 * scale) ** 3 / 1000
+    assert res.volume_cm3 > 0.7 * sphere_cm3
+    assert len(out.split(only_watertight=False)) == 1
+
+
 def test_glb_path(tmp_path):
     glb = tmp_path / "x.glb"
     glb.write_bytes(b"x")

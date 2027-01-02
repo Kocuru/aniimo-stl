@@ -21,6 +21,9 @@ deterministic geometry.
    You can also load your own GLB/OBJ/PLY/STL.
 3. **STL**: keeps the geometry only, converts Y-up to Z-up, closes the mesh with a voxel remesh
    (watertight, no inner faces), smooths it, scales it to the height in mm and puts it on the bed.
+   Generated meshes are often open shells: holes up to about 16% of the model size are sealed and the
+   inside is filled, thin sheets (capes, hats) get a minimum wall thickness, and fur strands thinner
+   than the "Usuń drobne detale" value are removed.
    Shows the size, face count, whether it is watertight and the volume.
 
 ## Requirements

@@ -13,6 +13,7 @@ import trimesh
 from skimage import measure
 
 SUFFIXES = {".glb", ".gltf", ".obj", ".ply", ".stl"}
+SEAL_FRACTION = 0.08  # holes in the shell up to about 16% of the model size are closed
 RESOLUTIONS = {"Zgrubnie (128)": 128, "Standard (256)": 256, "Dokładnie (384)": 384}
 
 
@@ -71,32 +72,53 @@ def load_geometry(path: Path) -> trimesh.Trimesh:
     return trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=True)
 
 
-def _morph(grid: np.ndarray, close_vox: float, open_vox: float) -> np.ndarray:
-    """Closing (seal small gaps) -> fill inner holes -> opening (remove parts thinner than 2*open_vox).
-
-    Uses distance transforms, so a radius costs the same time whatever its size."""
+def _grow(g: np.ndarray, r: float) -> np.ndarray:
     from scipy import ndimage
-    g = grid
-    if close_vox > 0:
-        dilated = g | (ndimage.distance_transform_edt(~g) <= close_vox)
-        g = ndimage.distance_transform_edt(dilated) > close_vox
-    g = ndimage.binary_fill_holes(g)
+    return g | (ndimage.distance_transform_edt(~g) <= r)
+
+
+def _morph(surface: np.ndarray, wall_vox: float, open_vox: float, seal_vox: float,
+           keep_sheet: float = 0.02) -> np.ndarray:
+    """Surface voxels (often an open, holey shell) -> printable solid.
+
+    1. Fur: an opening by ``open_vox`` of the walled surface cuts thin strands off. The surface it cut off
+       is kept only in big connected pieces (at least ``keep_sheet`` of the surface: a cape sheet, an open
+       shell); fur falls apart into many small pieces and is dropped. This runs first, otherwise a hair
+       forest would later seal into one big ball.
+    2. Inside: grow the surface by ``seal_vox`` so holes up to about 2 * seal close, take the cavity this
+       encloses (the "core") and grow it back by the same amount. Only real cavities are filled, so gaps
+       between a cape and the body or between the legs stay open.
+    3. Walls: every surface grown by ``wall_vox``, so zero-thickness sheets (capes, hats) get a printable wall.
+    Distance transforms: the cost does not grow with the radius."""
+    from scipy import ndimage
     if open_vox > 0:
-        eroded = ndimage.distance_transform_edt(g) > open_vox
-        if not eroded.any():
-            raise ValueError("„Usuń drobne detale” jest za duże: nic nie zostało z bryły. Zmniejsz wartość.")
-        g = eroded | (ndimage.distance_transform_edt(~eroded) <= open_vox)
+        g = ndimage.binary_fill_holes(_grow(surface, wall_vox))
+        opened = _grow(ndimage.distance_transform_edt(g) > open_vox, open_vox)
+        labels, n = ndimage.label(surface & ~opened, structure=np.ones((3, 3, 3), bool))
+        if n:
+            sizes = np.bincount(labels.ravel())
+            sizes[0] = 0
+            small = np.flatnonzero((sizes > 0) & (sizes < keep_sheet * surface.sum()))
+            surface = surface & ~np.isin(labels, small)
+    sealed = _grow(surface, seal_vox)
+    core = ndimage.binary_fill_holes(sealed) & ~sealed
+    g = ndimage.binary_fill_holes(_grow(surface, wall_vox) | _grow(core, seal_vox + 1))
+    if open_vox > 0 and not (ndimage.distance_transform_edt(g) > open_vox).any():
+        raise ValueError("„Usuń drobne detale” jest za duże: nic nie zostałoby z bryły. Zmniejsz wartość.")
     return g
 
 
 def voxel_remesh(mesh: trimesh.Trimesh, resolution: int, mm_per_unit: float = 0.0,
-                 remove_detail_mm: float = 0.0) -> trimesh.Trimesh:
+                 remove_detail_mm: float = 0.0, min_wall_mm: float = 1.0) -> trimesh.Trimesh:
     pitch = float(mesh.extents.max()) / resolution
-    vox = mesh.voxelized(pitch).fill()
-    open_vox = remove_detail_mm / (pitch * mm_per_unit) if remove_detail_mm and mm_per_unit else 0.0
-    margin = int(np.ceil(max(1.5, open_vox))) + 2
+    vox = mesh.voxelized(pitch)  # surface only: .fill() fails on open meshes, the wall step handles it
+    mm_per_vox = pitch * mm_per_unit if mm_per_unit else 0.0
+    wall_vox = max(1.0, (min_wall_mm / 2) / mm_per_vox) if mm_per_vox else 1.5
+    open_vox = remove_detail_mm / mm_per_vox if remove_detail_mm and mm_per_vox else 0.0
+    seal_vox = max(2.0, SEAL_FRACTION * resolution)
+    margin = int(np.ceil(max(wall_vox, seal_vox) + open_vox)) + 3
     grid = np.pad(vox.matrix.astype(bool), margin)
-    grid = _morph(grid, close_vox=1.5, open_vox=open_vox)
+    grid = _morph(grid, wall_vox=wall_vox, open_vox=open_vox, seal_vox=seal_vox)
     verts, faces, _, _ = measure.marching_cubes(grid.astype(np.float32), level=0.5)
     verts = (verts - margin) * pitch + vox.translation
     return trimesh.Trimesh(vertices=verts, faces=faces, process=True)
@@ -130,20 +152,23 @@ def preview(src: Path, out: Path, target_faces: int = 200_000, z_up: bool = Fals
 
 
 def to_stl(src: Path, out: Path, height_mm: float = 80, resolution: int = 256, remesh: bool = True,
-           smooth: int = 10, y_up: bool = True, largest_only: bool = True, remove_detail_mm: float = 0.0) -> StlResult:
+           smooth: int = 10, y_up: bool = True, largest_only: bool = True, remove_detail_mm: float = 0.0,
+           min_wall_mm: float = 1.0) -> StlResult:
     if not 1 <= height_mm <= 1000:
         raise ValueError("Wysokość musi być w zakresie 1–1000 mm")
     if not 32 <= resolution <= 600:
         raise ValueError("Szczegółowość musi być w zakresie 32–600")
     if not 0 <= remove_detail_mm <= 10:
         raise ValueError("„Usuń drobne detale” musi być w zakresie 0–10 mm")
+    if not 0.2 <= min_wall_mm <= 10:
+        raise ValueError("„Minimalna grubość ścianki” musi być w zakresie 0,2–10 mm")
     mesh = load_geometry(src)
     faces_in = len(mesh.faces)
     if y_up:
         mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
     if remesh:
         mesh = voxel_remesh(mesh, resolution, mm_per_unit=height_mm / float(mesh.extents[2]),
-                            remove_detail_mm=remove_detail_mm)
+                            remove_detail_mm=remove_detail_mm, min_wall_mm=min_wall_mm)
     mesh, dropped = keep_parts(mesh, largest_only)
     if smooth:
         trimesh.smoothing.filter_taubin(mesh, iterations=smooth)

@@ -372,7 +372,8 @@ def use_saved(name, progress=gr.Progress()):
 
 # --- step 3: STL -----------------------------------------------------------------------------------
 
-def make_stl(mesh_path, height, resolution_label, largest_only, smooth, detail_mm, progress=gr.Progress()):
+def make_stl(mesh_path, height, resolution_label, largest_only, smooth, detail_mm, wall_mm=1.0,
+             progress=gr.Progress()):
     if not mesh_path or not Path(mesh_path).exists():
         raise gr.Error("Najpierw wygeneruj albo wczytaj siatkę w kroku 2.")
     progress(0.2, desc="Domykam siatkę, usuwam drobne detale i wygładzam…")
@@ -381,7 +382,7 @@ def make_stl(mesh_path, height, resolution_label, largest_only, smooth, detail_m
         res = mesh.to_stl(src, STL / f"{src.stem}-{int(height)}mm.stl", height_mm=float(height),
                           resolution=mesh.RESOLUTIONS.get(resolution_label, 256), smooth=int(smooth),
                           y_up=src.suffix.lower() != ".stl", largest_only=largest_only,
-                          remove_detail_mm=float(detail_mm or 0))
+                          remove_detail_mm=float(detail_mm or 0), min_wall_mm=float(wall_mm or 1.0))
     except ValueError as e:
         raise gr.Error(str(e)) from e
     return view_of(res.path, z_up=True), str(res.path), res.summary()
@@ -489,7 +490,9 @@ def build() -> gr.Blocks:
             res = gr.Dropdown(list(mesh.RESOLUTIONS), value="Standard (256)", label="Szczegółowość")
             smooth = gr.Slider(0, 40, value=15, step=1, label="Wygładzanie (kanciastość)")
             detail = gr.Slider(0, 3, value=0.6, step=0.1, label="Usuń drobne detale (futro) [mm]",
-                               info="Usuwa wszystko cieńsze niż 2× ta wartość. Za dużo = zaokrąglone pazury i rogi.")
+                               info="Usuwa cienkie pasma (futro). Duże cienkie płaty, np. peleryna, zostają.")
+            wall = gr.Slider(0.4, 3, value=1.0, step=0.1, label="Minimalna grubość ścianki [mm]",
+                             info="Cienkie płaty (peleryna, kapelusz, uszy) dostają co najmniej taką grubość.")
             largest = gr.Checkbox(True, label="Tylko największa bryła (usuwa luźne okruchy)")
         with gr.Row():
             stl_btn = gr.Button("Zrób STL", variant="primary")
@@ -521,7 +524,7 @@ def build() -> gr.Blocks:
         upload.upload(use_uploaded, upload, [mesh_view, mesh_file, gen_msg, mesh_state, saved])
         saved.input(use_saved, saved, [mesh_view, mesh_file, gen_msg, mesh_state])
         saved_refresh.click(lambda: gr.update(choices=saved_meshes()), None, saved)
-        stl_btn.click(make_stl, [mesh_state, height, res, largest, smooth, detail], [stl_view, stl_file, stl_msg])
+        stl_btn.click(make_stl, [mesh_state, height, res, largest, smooth, detail, wall], [stl_view, stl_file, stl_msg])
         stl_folder.click(lambda: open_folder(STL), None, stl_msg)
     return demo
 
