@@ -109,6 +109,17 @@ def test_remove_detail_too_big(tmp_path):
         mesh.to_stl(_yup_glb(tmp_path / "m.glb"), tmp_path / "m.stl", height_mm=10, resolution=64, remove_detail_mm=9)
 
 
+def test_preview_is_light_and_cached(tmp_path):
+    big = trimesh.creation.icosphere(subdivisions=6, radius=1.0)  # 81920 faces
+    src = tmp_path / "big.glb"
+    big.export(src)
+    out = mesh.preview(src, tmp_path / "p.glb", target_faces=5000)
+    small = mesh.load_geometry(out)
+    assert len(small.faces) <= 5500 and small.extents == pytest.approx(big.extents, rel=0.05)
+    stamp = out.stat().st_mtime
+    assert mesh.preview(src, tmp_path / "p.glb", target_faces=5000).stat().st_mtime == stamp  # cached
+
+
 def test_glb_path(tmp_path):
     glb = tmp_path / "x.glb"
     glb.write_bytes(b"x")

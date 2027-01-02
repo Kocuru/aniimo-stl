@@ -207,7 +207,7 @@ def generate(image, shots, view, url, vram, faces, seed, progress=gr.Progress())
     src = Path(image)
     out = MESHES / f"{mesh_name(src, shots, view)}-{stamp}.glb"
     path, status = trellis.generate_mesh(found, src, out, vram=vram, faces=int(faces), seed=int(seed))
-    return str(path), str(path), f"Siatka gotowa: `{path.name}`  \n{status}", str(path)
+    return view_of(path), str(path), f"Siatka gotowa: `{path.name}`  \n{status}", str(path)
 
 
 # --- step 2b: Pixal3D multi-view (4 shots) --------------------------------------------------------------
@@ -282,13 +282,14 @@ def generate_multi(shots, url, swap, resolution, seed, progress=gr.Progress()):
     out = MESHES / f"{shots['_name']}-4views-{stamp}.glb"
     s = int(seed) if int(seed) >= 0 else int.from_bytes(os.urandom(3), "big")
     path = comfy.generate(found, prepared, out, seed=s, resolution=int(resolution), progress=progress)
-    return (str(path), str(path), f"Siatka z 4 ujęć gotowa: `{path.name}` (seed {s})", str(path),
+    progress(0.97, desc="Przygotowuję podgląd…")
+    return (view_of(path), str(path), f"Siatka z 4 ujęć gotowa: `{path.name}` (seed {s})", str(path),
             [(str(p), gallery.VIEW_LABELS[name]) for name, p in prepared.items()])
 
 
 def use_uploaded(file):
     if not file:
-        return gr.update(), gr.update(), "", None
+        return gr.update(), gr.update(), "", None, gr.update()
     src = Path(file)
     if src.suffix.lower() in IMAGE_SUFFIXES:
         raise gr.Error("To jest obraz, a to pole przyjmuje gotową siatkę 3D. Obraz przeciągnij do pola "
@@ -297,8 +298,40 @@ def use_uploaded(file):
         raise gr.Error("Obsługiwane pliki: GLB, GLTF, OBJ, PLY, STL.")
     dst = MESHES / src.name
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_bytes(src.read_bytes())
-    return str(dst), str(dst), f"Wczytano własną siatkę: `{dst.name}`", str(dst)
+    if not (dst.exists() and dst.stat().st_size == src.stat().st_size):
+        dst.write_bytes(src.read_bytes())
+    return view_of(dst), str(dst), f"Wczytano własną siatkę: `{dst.name}`", str(dst), gr.update(choices=saved_meshes())
+
+
+# --- saved meshes and viewer previews ---------------------------------------------------------------
+
+PREVIEWS = DATA / "previews"
+
+
+def view_of(path: Path, z_up: bool = False) -> str:
+    """Path for the 3D viewer: a light, smooth-shaded copy (big meshes do not render in the browser)."""
+    try:
+        return str(mesh.preview(Path(path), PREVIEWS / f"{Path(path).stem}{'-stl' if z_up else ''}-preview.glb", z_up=z_up))
+    except Exception as e:  # noqa: BLE001 - the preview must never block the real work
+        gr.Warning(f"Podgląd niedostępny ({type(e).__name__}), ale plik jest w porządku.")
+        return None
+
+
+def saved_meshes() -> list[tuple[str, str]]:
+    files = [p for p in MESHES.glob("*") if p.is_file() and p.suffix.lower() in mesh.SUFFIXES]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return [(f"{p.name}  ({p.stat().st_size / 1e6:.0f} MB, {datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M})", p.name)
+            for p in files]
+
+
+def use_saved(name, progress=gr.Progress()):
+    if not name:
+        return gr.update(), gr.update(), "", gr.update()
+    path = (MESHES / name).resolve()
+    if path.parent != MESHES.resolve() or not path.is_file():
+        raise gr.Error("Nie ma już tego pliku. Kliknij „Odśwież listę”.")
+    progress(0.3, desc="Przygotowuję podgląd…")
+    return view_of(path), str(path), f"Wybrano zapisaną siatkę: `{path.name}`", str(path)
 
 
 # --- step 3: STL -----------------------------------------------------------------------------------
@@ -315,7 +348,7 @@ def make_stl(mesh_path, height, resolution_label, largest_only, smooth, detail_m
                           remove_detail_mm=float(detail_mm or 0))
     except ValueError as e:
         raise gr.Error(str(e)) from e
-    return str(res.path), str(res.path), res.summary()
+    return view_of(res.path, z_up=True), str(res.path), res.summary()
 
 
 # --- UI --------------------------------------------------------------------------------------------
@@ -384,7 +417,10 @@ def build() -> gr.Blocks:
                         faces = gr.Slider(50_000, 700_000, value=250_000, step=10_000, label="Liczba ścian")
                         seed = gr.Number(-1, label="Seed (-1 = losowy)", precision=0)
                 gen_btn = gr.Button("Generuj siatkę w TRELLIS", variant="primary")
-        upload = gr.File(label="…albo wczytaj gotową siatkę 3D (GLB/OBJ/PLY/STL)", height=90)
+        with gr.Row():
+            saved = gr.Dropdown(saved_meshes(), label="…albo wybierz zapisaną siatkę (z app/data/meshes)", scale=4)
+            saved_refresh = gr.Button("Odśwież listę", size="sm", scale=1)
+        upload = gr.File(label="…albo wczytaj gotową siatkę 3D z dysku (GLB/OBJ/PLY/STL)", height=90)
         gen_msg = gr.Markdown()
         with gr.Row():
             mesh_view = gr.Model3D(label="Siatka", height=380)
@@ -416,14 +452,18 @@ def build() -> gr.Blocks:
         pixal_check.click(check_pixal, comfy_url, [comfy_url, pixal_msg, pixal_dl])
         pixal_dl.click(download_pixal, comfy_url, [pixal_msg, pixal_dl])
         mv_btn.click(generate_multi, [shots_state, comfy_url, mv_swap, mv_res, mv_seed],
-                     [mesh_view, mesh_file, gen_msg, mesh_state, rig_view])
+                     [mesh_view, mesh_file, gen_msg, mesh_state, rig_view]).then(
+            lambda: gr.update(choices=saved_meshes()), None, saved)
         shots_view.select(on_shot_click, shots_state, [view, src_img])
         drop_url.input(on_shot_drop, [shots_state, drop_url], [view, src_img])
         view.input(on_view, [shots_state, view], src_img)
         shots_folder.click(lambda: open_folder(SHOTS), None, dl_msg)
         gen_btn.click(generate, [src_img, shots_state, view, url, vram, faces, seed],
-                      [mesh_view, mesh_file, gen_msg, mesh_state])
-        upload.upload(use_uploaded, upload, [mesh_view, mesh_file, gen_msg, mesh_state])
+                      [mesh_view, mesh_file, gen_msg, mesh_state]).then(
+            lambda: gr.update(choices=saved_meshes()), None, saved)
+        upload.upload(use_uploaded, upload, [mesh_view, mesh_file, gen_msg, mesh_state, saved])
+        saved.input(use_saved, saved, [mesh_view, mesh_file, gen_msg, mesh_state])
+        saved_refresh.click(lambda: gr.update(choices=saved_meshes()), None, saved)
         stl_btn.click(make_stl, [mesh_state, height, res, largest, smooth, detail], [stl_view, stl_file, stl_msg])
         stl_folder.click(lambda: open_folder(STL), None, stl_msg)
     return demo

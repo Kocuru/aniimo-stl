@@ -50,6 +50,23 @@ def test_shot_drop_selects_view(app, tmp_path):
     assert view["value"] == "back" and image == str(shot.resolve())
 
 
+def test_saved_meshes_and_selection(app, tmp_path):
+    import trimesh
+    meshes = tmp_path / "data" / "meshes"
+    meshes.mkdir(parents=True)
+    trimesh.creation.box().export(meshes / "old.glb")
+    (meshes / "notes.txt").write_text("x")
+    import os, time
+    os.utime(meshes / "old.glb", (time.time() - 100, time.time() - 100))
+    trimesh.creation.icosphere().export(meshes / "new.glb")
+    assert [v for _, v in app.saved_meshes()] == ["new.glb", "old.glb"]
+    view, file, msg, state = app.use_saved("old.glb", progress=lambda *a, **k: None)
+    assert state == str((meshes / "old.glb").resolve()) and Path(view).name == "old-preview.glb"
+    import gradio as gr
+    with pytest.raises(gr.Error):
+        app.use_saved("../../secret.glb", progress=lambda *a, **k: None)
+
+
 def test_mesh_name(app, tmp_path):
     shots = {"front": str(tmp_path / "a" / "front.png"), "_name": "inferlupa-base-normal"}
     assert app.mesh_name(tmp_path / "cache" / "front.png", shots, "front") == "inferlupa-base-normal-front"

@@ -95,6 +95,22 @@ def keep_parts(mesh: trimesh.Trimesh, largest_only: bool) -> tuple[trimesh.Trime
     return trimesh.util.concatenate(keep), len(parts) - len(keep)
 
 
+def preview(src: Path, out: Path, target_faces: int = 200_000, z_up: bool = False) -> Path:
+    """Light copy of a mesh for the browser viewer: decimated to about ``target_faces``, with smooth
+    vertex normals so it does not look faceted. The full mesh is kept for the STL step.
+    ``z_up``: the source is Z-up (our STL); the viewer is Y-up, so it is turned back for display."""
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    m = load_geometry(src)
+    if len(m.faces) > target_faces:
+        m = m.simplify_quadric_decimation(face_count=target_faces)
+    if z_up:
+        m.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    m.export(out, file_type="glb", include_normals=True)
+    return out
+
+
 def to_stl(src: Path, out: Path, height_mm: float = 80, resolution: int = 256, remesh: bool = True,
            smooth: int = 10, y_up: bool = True, largest_only: bool = True, remove_detail_mm: float = 0.0) -> StlResult:
     if not 1 <= height_mm <= 1000:
